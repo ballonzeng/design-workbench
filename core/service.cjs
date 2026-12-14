@@ -3,6 +3,7 @@ const fs=require('node:fs');const fsp=fs.promises;const path=require('node:path'
 const selfsigned=require('selfsigned');const {Store,digest}=require('./store.cjs');const {Nas,exists,guarded}=require('./nas.cjs');const {Assets,archiveSpec}=require('./assets.cjs');const {parseRequirement,patchWorkbook,workflowFields,workbookTaskId,identifyWorkbook}=require('./workbook.cjs');
 const {RequirementsSync,reconcileTask,itemsIdentity,assignedInboxState,onlyBarcodeSync}=require('./requirements-sync.cjs');
 const {currentUpload,cancelStaleUploads}=require('./archive-state.cjs');
+const {WorkbookJournals}=require('./workbook-journals.cjs');
 const {Products}=require('./products.cjs');
 const R=require('./rules.cjs');
 const W=require('./work-calendar.cjs');
@@ -12,8 +13,8 @@ const {isHistoricalTask}=require('./historical-tasks.cjs');
 const historicalTasks=store=>store.historicalTasks();
 const requestIdentity=task=>JSON.stringify([task.requestedAt,task.code,R.normalize(task.product)]);
 class Service extends EventEmitter{
- constructor(dir,{identity=null,saveIdentity=null,host='0.0.0.0',port=47831}={}){
-  super();this.store=new Store(dir);this.nas=new Nas(this.store);this.products=new Products(this.store,this.nas);this.assets=new Assets(this.store,this.nas,this.products);this.identity=identity;this.saveIdentity=saveIdentity;this.host=host;this.port=port;this.streams=new Map();this.drafts=new Map();this.rateLimits=new Map();this.startError=null;
+ constructor(dir,{journalRoot=null,identity=null,saveIdentity=null,host='0.0.0.0',port=47831}={}){
+  super();this.store=new Store(dir);this.journals=journalRoot?new WorkbookJournals(this.store,journalRoot):null;this.nas=new Nas(this.store,this.journals);this.products=new Products(this.store,this.nas);this.assets=new Assets(this.store,this.nas,this.products);this.identity=identity;this.saveIdentity=saveIdentity;this.host=host;this.port=port;this.streams=new Map();this.drafts=new Map();this.rateLimits=new Map();this.startError=null;
  }
  async start(){
   if(!this.identity){const generated=await selfsigned.generate([{name:'commonName',value:'design-workbench.local'}],{keySize:2048,algorithm:'sha256',notAfterDate:new Date(Date.now()+5*365*86400000),extensions:[{name:'basicConstraints',cA:true},{name:'keyUsage',keyCertSign:true,digitalSignature:true,keyEncipherment:true},{name:'extKeyUsage',serverAuth:true},{name:'subjectAltName',altNames:[{type:2,value:'design-workbench.local'}]}]});this.identity={key:generated.private,cert:generated.cert};if(this.saveIdentity)await this.saveIdentity(this.identity)}
@@ -21,7 +22,17 @@ class Service extends EventEmitter{
   this.server.requestTimeout=30*60*1000;this.server.headersTimeout=20000;
   await new Promise((resolve,reject)=>{this.server.once('error',reject);this.server.listen(this.port,this.host,resolve)});this.port=this.server.address().port;
   this.migrateContributionStandard();
-   if(this.store.get('setting','nas')){try{await this.ensureNasConnection(true);const issues=this.store.get('setting','importIssues')||[];if(issues.length)await this.scanExisting()}catch{}}
+   if(this.store.get('setting','nas')){try{await this.ensureNasConnection(true);const issues=this.store.get('setting','importIssues')||[];if(issues.some(i=>i.stage!==R.STAGES[4]))await this.scanExisting({includeCompleted:false})}catch{}}
+  if(this.journals){
+   this.journals.due=true;
+   this.journalTimer=setInterval(()=>{
+    if(this.journalRunning||(!this.journals.due&&Date.now()-(this.journals.lastRun?.at||0)<3600000))return;
+    this.journalRunning=this.store.exclusive(()=>this.journals.prune()).then(r=>{
+     if(r.removed||r.error)this.broadcast();
+    }).catch(e=>{this.journals.lastError=e.message}).finally(()=>{this.journalRunning=null});
+   },30000);
+   this.journalTimer.unref();
+  }
   this.requirementsSync=new RequirementsSync(this);this.on('sync-status',status=>{for(const stream of this.streams.values())stream.res.write('data: '+JSON.stringify({kind:'sync-status',status})+'\n\n')});this.requirementsSync.start();this.archiveRetryTimer=setInterval(()=>{if(this.archiveRetryRunning||!this.nas.lease)return;this.archiveRetryRunning=this.store.exclusive(()=>this.retryArchives()).catch(()=>{}).finally(()=>{this.archiveRetryRunning=null})},30000);this.archiveRetryTimer.unref();return this;
  }
  async retryArchives(){
@@ -32,12 +43,12 @@ class Service extends EventEmitter{
    try{const count=await run();if(phase==='uploads')restored=count}catch(e){errors.push({phase,message:e.message})}
   }
   const previous=this.archiveRetryStatus;
-  this.archiveRetryStatus={lastAttemptAt,restored,errors};
-  if(restored||JSON.stringify(previous?.errors||[])!==JSON.stringify(errors))this.broadcast();
+  this.archiveRetryStatus={lastAttemptAt,restored,errors,paused:this.assets.paused()};
+  if(restored||JSON.stringify(previous?.paused||[])!==JSON.stringify(this.archiveRetryStatus.paused)||JSON.stringify(previous?.errors||[])!==JSON.stringify(errors))this.broadcast();
   return this.archiveRetryStatus;
  }
  checkRollbackUploads(task){
-  const uploads=this.store.all('upload').filter(u=>u.taskId===task.id&&currentUpload(task,u));
+  const uploads=this.store.liveUploads().filter(u=>u.taskId===task.id&&currentUpload(task,u));
   const pending=uploads.find(u=>u.status==='publishing'||[...this.assets.inflight].some(k=>k.startsWith(u.id+'/')));
   if(pending)R.fail('产物正在写入或传输，或等待归档回填恢复；请先完成恢复后再回退'+(pending.error?'。当前原因：'+pending.error:''),409);
  }
@@ -107,10 +118,11 @@ class Service extends EventEmitter{
  snapshot(actor){
   const tasks=[...this.store.all('task'),...(actor.role==='manager'?historicalTasks(this.store):[])].filter(t=>!(t.state<4&&!t.sealed&&t.workbookSyncIssue?.message==='五个状态文件夹内未找到原需求表，请检查是否被移动或改名')).filter(t=>actor.role==='manager'||t.owner===actor.personId&&t.state>0).sort((a,b)=>(a.state===0?0:1)-(b.state===0?0:1)||(b.updatedAt-a.updatedAt));
   const nasStatus={connected:!!this.nas.lease&&!this.nas.error&&!this.startError,error:this.startError||this.nas.error};
+  const paired=new Set(actor.role==='manager'?this.store.all('token').filter(t=>!t.revoked).map(t=>t.personId):[]);
   const serverTime=Date.now(),workPolicies=this.store.get('setting','workPolicies')||{},month=R.monthKey(serverTime),range=require('./report.cjs').periodRange('month',month+'-01'),monthlyCalendar=W.capacity(range.start,range.end,workPolicies,serverTime);
   for(const task of tasks){const timing=taskDuration(task,{to:serverTime,policies:workPolicies});task.effectiveElapsedMs=timing.recordedMs;task.effectiveTimingComplete=timing.complete;const {intervals,...display}=timing;task.designTiming=display;task.confirmationWaitingMs=task.state===3&&Number.isFinite(task.reviewAt)?W.actualWorkingMs(task.reviewAt,serverTime,workPolicies):null}
-  return {role:actor.role,person:R.PEOPLE.find(p=>p.id===actor.personId),serverTime,tasks,people:actor.role==='manager'?R.PEOPLE.map(p=>({...p,removed:!!this.store.get('removedMember',p.id),online:this.online(p.id),paired:this.store.all('token').some(t=>t.personId===p.id&&!t.revoked)})):[],rates:R.RATES,categories:R.CATEGORIES,monthlyCapacity:monthlyCalendar.points,monthlyCalendar,workPolicy:W.policyFor(month,workPolicies),workPolicies,workPolicyRevision:this.store.get('setting','workPolicyRevision')||0,nasStatus,workbookSync:this.requirementsSync?.status,workbookSyncVersion:1,pendingWorkbookSyncVersion:1,archiveStorageVersion:3,durationCalculationVersion:1,
-   ...(actor.role==='manager'?{config:this.nas.config||this.store.get('setting','nas'),port:this.port,jobs:this.store.all('job').filter(j=>j.status==='prepared').map(j=>({id:j.id,taskId:j.next?.id,error:j.error||'等待恢复'})),archiveRetry:this.archiveRetryStatus||null,importIssues:this.store.get('setting','importIssues')||[],events:this.store.recent(30)}:{})};
+  return {role:actor.role,person:R.PEOPLE.find(p=>p.id===actor.personId),serverTime,tasks,people:actor.role==='manager'?R.PEOPLE.map(p=>({...p,removed:!!this.store.get('removedMember',p.id),online:this.online(p.id),paired:paired.has(p.id)})):[],rates:R.RATES,categories:R.CATEGORIES,monthlyCapacity:monthlyCalendar.points,monthlyCalendar,workPolicy:W.policyFor(month,workPolicies),workPolicies,workPolicyRevision:this.store.get('setting','workPolicyRevision')||0,nasStatus,workbookSync:this.requirementsSync?.status,workbookSyncVersion:1,pendingWorkbookSyncVersion:1,archiveStorageVersion:3,durationCalculationVersion:1,
+   ...(actor.role==='manager'?{config:this.nas.config||this.store.get('setting','nas'),port:this.port,...(!actor.tokenHash&&this.journals?{journalPolicy:this.journals.summary()}:{}),pausedArchives:this.assets.paused(),jobs:this.store.preparedJobs().map(j=>({id:j.id,taskId:j.next?.id,error:j.error||'等待恢复'})),archiveRetry:this.archiveRetryStatus||null,importIssues:this.store.get('setting','importIssues')||[],events:this.store.recent(30)}:{})};
  }
  async importFile(bytes,filename,options={},state=0,existing=false){
   // Asset category belongs to the final delivery folder, not to requirement intake.
@@ -152,7 +164,7 @@ class Service extends EventEmitter{
   const signature=t=>JSON.stringify(t.items.map(i=>[i.row,i.type,i.qty,i.extra||0,i.points]));
   if(keep.filename!==duplicate.filename||keep.state!==duplicate.state||keep.owner!==duplicate.owner||requestIdentity(keep)!==requestIdentity(duplicate)||signature(keep)!==signature(duplicate))R.fail('两条任务内容或状态不同，无法安全合并');
   if([keep,duplicate].some(t=>t.blocked||t.sealed||t.runningSince||t.items.some(i=>i.sealed)))R.fail('任务正在处理或已有封存记录，不能清理');
-  const ids=[keep.id,duplicate.id];if(this.store.all('asset').some(a=>ids.includes(a.taskId))||this.store.all('upload').some(a=>ids.includes(a.taskId))||this.store.all('job').some(j=>j.status==='prepared'&&ids.includes(j.next?.id)))R.fail('任务存在资产或上传操作，不能清理');
+  const ids=[keep.id,duplicate.id];if(this.store.all('asset').some(a=>ids.includes(a.taskId))||this.store.all('upload').some(a=>ids.includes(a.taskId))||this.store.preparedJobs().some(j=>j.status==='prepared'&&ids.includes(j.next?.id)))R.fail('任务存在资产或上传操作，不能清理');
   return {keep,duplicate,file,hash:digest(bytes)};
  }
  async repairDuplicate(actor,payload){
@@ -165,14 +177,17 @@ class Service extends EventEmitter{
  }
  async repairRenamedDuplicates({includeCompleted=true}={}){
   const tasks=this.store.all('task').filter(t=>includeCompleted||t.state!==4),live=new Map();let repaired=0;
-  for(const task of tasks){try{live.set(task.id,await exists(this.nas.taskPath(task)))}catch{live.set(task.id,false)}}
+  const suspects=tasks.filter(t=>/未找到原需求表/.test(t.workbookSyncIssue?.message||''));
+  const keys=new Set(suspects.map(requestIdentity));
+  if(!keys.size||tasks.filter(t=>keys.has(requestIdentity(t))).length===keys.size)return 0;
+  for(const task of tasks.filter(t=>keys.has(requestIdentity(t)))){try{live.set(task.id,await exists(this.nas.taskPath(task)))}catch{live.set(task.id,false)}}
   for(const missing of tasks){
    if(!/未找到原需求表/.test(missing.workbookSyncIssue?.message||'')||live.get(missing.id)||missing.sealed||missing.items.some(item=>item.sealed))continue;
    const candidates=tasks.filter(other=>other.id!==missing.id&&live.get(other.id)&&!other.sealed&&!other.items.some(item=>item.sealed)&&other.owner===missing.owner&&requestIdentity(other)===requestIdentity(missing)&&itemsIdentity(other.items)===itemsIdentity(missing.items));
    if(candidates.length!==1)continue;const current=candidates[0];
    // Legacy guesses are not proof. Merge only when the saved workbook identifies the original.
    if(workbookTaskId(await fsp.readFile(this.nas.taskPath(current)))!==missing.id)continue;
-   if(this.store.all('upload').some(u=>u.taskId===current.id)||this.store.all('asset').some(a=>a.taskId===current.id)||this.store.all('job').some(j=>j.status==='prepared'&&j.next?.id===current.id))continue;
+   if(this.store.all('upload').some(u=>u.taskId===current.id)||this.store.all('asset').some(a=>a.taskId===current.id)||this.store.preparedJobs().some(j=>j.status==='prepared'&&j.next?.id===current.id))continue;
    const merged={...current,id:missing.id,createdAt:Math.min(missing.createdAt||Date.now(),current.createdAt||Date.now()),version:Math.max(missing.version||0,current.version||0)+1,updatedAt:Date.now(),workbookSyncIssue:null,previousOriginalHash:missing.originalHash};
    for(const key of ['assignmentId','assignedAt','receivedAt','readAt','elapsedMs','startedAt','reviewAt','completedAt','runningSince','pauseReason','importedTiming','externalTiming'])if(missing[key]!==undefined&&missing[key]!==null)merged[key]=missing[key];
    this.store.atomic(()=>{this.store.db.prepare('UPDATE events SET taskId=? WHERE taskId=?').run(missing.id,current.id);this.store.remove('task',current.id);this.store.put('task',missing.id,merged);this.store.event('renamed-duplicate-repaired','system',missing.id,{removedTaskId:current.id,from:missing.filename,to:current.filename})});
@@ -184,11 +199,12 @@ class Service extends EventEmitter{
   if(this.scanExistingPromise)return this.scanExistingPromise;
   this.scanExistingPromise=this.runScanExisting(options).finally(()=>{this.scanExistingPromise=null});return this.scanExistingPromise;
  }
- async runScanExisting({includeCompleted=true}={}){
-  await this.nas.ready();const scanRoot=this.nas.config.taskRoot;includeCompleted=includeCompleted||this.store.get('setting','requirementsInitialScan')?.root!==scanRoot;const repaired=await this.repairRenamedDuplicates({includeCompleted}),issues=includeCompleted?[]:(this.store.get('setting','importIssues')||[]).filter(i=>i.stage===R.STAGES[4]);let count=0,relinked=0;const known=new Set(this.store.all('task').map(t=>t.filename));
+ async runScanExisting({includeCompleted=true,catalog=new Map()}={}){
+  await this.nas.ready();const scanRoot=this.nas.config.taskRoot;includeCompleted=includeCompleted||(this.store.get('setting','requirementsInitialScan')?.root!==scanRoot&&!this.store.all('task').length);const repaired=await this.repairRenamedDuplicates({includeCompleted}),issues=includeCompleted?[]:(this.store.get('setting','importIssues')||[]).filter(i=>i.stage===R.STAGES[4]);let count=0,relinked=0;const known=new Set(this.store.all('task').map(t=>t.filename));
   for(let state=0;state<R.STAGES.length;state++){
    if(state===4&&!includeCompleted)continue;
    const dir=await guarded(this.nas.config.taskRoot,R.STAGES[state]),files=await fsp.readdir(dir,{withFileTypes:true});
+   catalog.set(state,files);
    for(const f of files){
     if(!f.isFile()||f.name.startsWith('~$')||f.name.startsWith('.')||/^命名和状态模板[：:]/.test(f.name))continue;
     if(f.name.toLowerCase().endsWith('.xls')){issues.push({filename:f.name,stage:R.STAGES[state],error:'文件是旧版 .xls 格式，请在 Excel 中另存为 .xlsx 后再导入',details:['文件是旧版 .xls 格式，请在 Excel 中另存为 .xlsx 后再导入']});continue}
@@ -214,13 +230,14 @@ class Service extends EventEmitter{
     }catch(e){issues.push({filename:f.name,stage:R.STAGES[state],error:e.reasons?.join('；')||e.message,details:e.reasons||[]})}
    }
   }
+  if(count||relinked||repaired)catalog.clear(); // Imports may move a file between stages.
   if(includeCompleted)this.store.put('setting','requirementsInitialScan',{root:scanRoot,at:Date.now()});
   const before=this.store.get('setting','importIssues')||[];if(JSON.stringify(before)!==JSON.stringify(issues))this.store.put('setting','importIssues',issues);return {imported:count,relinked,repaired,issues};
  }
  async call(actor,command,payload={},requestId=null){
   if(actor.role==='designer'&&this.store.get('removedMember',actor.personId))R.fail('你已被移出组织',403);
   if(!['manager','designer'].includes(actor.role)||!R.PEOPLE.some(p=>p.id===actor.personId))R.fail('无效账号',403);
-  if(actor.tokenHash&&['configure','manager-pair-code','manager-revoke'].includes(command))R.fail('请在负责人主机上执行此操作',403);
+  if(actor.tokenHash&&['configure','manager-pair-code','manager-revoke','journal-configure','journal-clean','archive-resume'].includes(command))R.fail('请在负责人主机上执行此操作',403);
   if(command==='work-calendar-preview'){
    R.manager(actor);if(typeof payload.month!=='string'||!W.validDate(payload.month+'-01'))R.fail('请选择有效月份');
    const policies={...(this.store.get('setting','workPolicies')||{})},savedPolicy=W.policyFor(payload.month,policies);
@@ -261,7 +278,12 @@ class Service extends EventEmitter{
   if(command==='product-groups'&&!payload.force&&this.products.indexReady()){R.manager(actor);return this.products.all()}
   if(command==='sync-requirements'){if(payload.includeCompleted)R.manager(actor);return this.requirementsSync.check(true,{includeCompleted:!!payload.includeCompleted})}
   if(command==='requirement-location'){
-   await this.requirementsSync.check();const task=this.store.get('task',payload.taskId);if(!task)R.fail('任务不存在',404);if(actor.role!=='manager')R.own(actor,task);
+   let task=this.store.get('task',payload.taskId);if(!task)R.fail('任务不存在',404);if(actor.role!=='manager')R.own(actor,task);
+   if(!task.sealed&&!(await exists(this.nas.taskPath(task)))){
+    await this.requirementsSync.checkTask(task.id);
+    task=this.store.get('task',payload.taskId);if(!task)R.fail('任务不存在',404);
+    if(actor.role!=='manager')R.own(actor,task);
+   }
    const file=await guarded(this.nas.config.taskRoot,R.STAGES[task.state],task.filename);
    if(!await exists(file))R.fail(task.workbookSyncIssue?.message||'NAS 原需求表未找到，请先同步任务');
    return {path:file,taskId:task.id,assignmentId:task.assignmentId};
@@ -292,7 +314,10 @@ class Service extends EventEmitter{
     // The same guard runs again under the mutation lock to cover new uploads.
     this.checkRollbackUploads(task);
     if(!task.sealed){const checked=await this.requirementsSync.checkTask(task.id,{acceptCodeCorrection:payload.confirmed===true&&payload.acceptCodeCorrection===true});if(!checked.checked)R.fail(checked.error||'当前需求表尚未检查完成',409);codeCorrection=checked.codeCorrection}
-   }else await this.requirementsSync.check(true,{includeCompleted:task.state===4});
+   }else {
+    const checked=await this.requirementsSync.checkTask(task.id);
+    if(!checked.checked)R.fail(checked.error||'尚未核对当前需求表',409);
+   }
   }
   return this.store.exclusive(async()=>{
    if(actor.role==='designer'&&this.store.get('removedMember',actor.personId))R.fail('你已被移出组织',403);
@@ -334,7 +359,7 @@ class Service extends EventEmitter{
     R.manager(actor);const draft=this.drafts.get(payload.draftId);if(!draft||Date.now()-draft.at>30*60000)R.fail('请重新选择需求表');
     result=await this.importFile(draft.bytes,draft.filename,{categories:payload.categories,extras:payload.extras});this.drafts.delete(payload.draftId);
    }else if(command==='scan'){
-    R.manager(actor);result=await this.scanExisting();
+    R.manager(actor);result=await this.scanExisting({includeCompleted:false});
    }else if(command==='action'){
     const old=this.store.get('task',payload.taskId);if(!old)R.fail('任务不存在',404);
     if(payload.action==='assign'&&this.store.get('removedMember',payload.owner))R.fail('该成员已移出组织，不能分配任务');
@@ -363,7 +388,7 @@ class Service extends EventEmitter{
    }else if(command==='archive-prepare'){
     const t=this.store.get('task',payload.taskId);if(!t)R.fail('任务不存在',404);const u=await this.assets.prepare(t,payload.itemId,actor,payload);result={id:u.id,received:u.received,files:u.files.map(({sha256,...f})=>f),status:u.status};
    }else if(command==='archive-commit'){
-    try{result=await this.assets.commit(payload.uploadId,actor)}catch(e){const u=this.store.get('upload',payload.uploadId);if(u?.actor===actor.personId&&u.status==='publishing'&&/Excel|占用|EBUSY|EPERM|EACCES|网络|连接|超时/i.test(e.message)){result={pending:true,taskId:u.taskId,uploadId:u.id,reason:'文件已接收，等待归档或回填：'+e.message+'。负责人端每30秒自动重试，无需重传。'}}else throw e}
+    try{result=await this.assets.commit(payload.uploadId,actor)}catch(e){const u=this.store.get('upload',payload.uploadId);if(u?.actor===actor.personId&&u.status==='publishing'&&/Excel|占用|EBUSY|EPERM|EACCES|网络|连接|超时/i.test(e.message)){result={pending:true,taskId:u.taskId,uploadId:u.id,reason:u.retryPaused?'连续 3 次归档失败，已暂停，请负责人在连接与维护中恢复。无需重传。':'文件已接收，等待归档或回填：'+e.message+'。负责人端将自动重试，连续失败 3 次后暂停，无需重传。'}}else throw e}
     }else if(command==='archive-reopen'){
     R.manager(actor);const task=this.store.get('task',payload.taskId);if(!task)R.fail('任务不存在',404);
     if(payload.version!==task.version)R.fail('任务已更新，请刷新后重试',409);
@@ -383,6 +408,15 @@ class Service extends EventEmitter{
      R.manager(actor);result=this.products.update(actor.personId,payload);
     }else if(command==='product-variant-move'){
      R.manager(actor);result=this.products.moveVariant(actor.personId,payload);
+   }else if(command==='archive-resume'){
+    R.manager(actor);result=await this.assets.resumePaused(payload.uploadId);
+   }else if(command==='journal-configure'||command==='journal-clean'){
+    R.manager(actor);if(!this.journals)R.fail('当前主机未启用本机备份管理');
+    if(command==='journal-configure')result=await this.journals.configure(payload);
+    else{
+     if(payload.confirmed!==true)R.fail('请确认要清理可清理的本机备份');
+     result=await this.journals.prune({manual:true,batch:50});
+    }
    }else if(command==='backup'){
     R.manager(actor);await this.nas.ready();const folder=path.join(this.nas.config.taskRoot,'_workbench-system','database-backups');await fsp.mkdir(folder,{recursive:true});
     const file=path.join(folder,'workbench-'+new Date().toISOString().replace(/[:.]/g,'-')+'.sqlite');
@@ -392,6 +426,6 @@ class Service extends EventEmitter{
    this.broadcast();return result;
   });
  }
- async stop(){clearInterval(this.archiveRetryTimer);await this.archiveRetryRunning;await this.requirementsSync?.stop();for(const stream of this.streams.values())stream.res.end();this.streams.clear();await this.nas.release();if(this.server)await new Promise(resolve=>this.server.close(resolve));this.store.close()}
+ async stop(){clearInterval(this.archiveRetryTimer);clearInterval(this.journalTimer);await this.journalRunning;await this.archiveRetryRunning;await this.requirementsSync?.stop();for(const stream of this.streams.values())stream.res.end();this.streams.clear();await this.nas.release();if(this.server)await new Promise(resolve=>this.server.close(resolve));this.store.close()}
 }
 module.exports={Service};

@@ -6,12 +6,29 @@ class Store{
  constructor(dir){
   fs.mkdirSync(dir,{recursive:true});this.dir=dir;this.db=new DatabaseSync(path.join(dir,'workbench.sqlite'));
   this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS records(kind TEXT NOT NULL,id TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(kind,id)); CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,at INTEGER NOT NULL,taskId TEXT,actor TEXT NOT NULL,kind TEXT NOT NULL,body TEXT NOT NULL);');
+  // Small partial indexes keep the polling path independent of historical jobs.
+  this.db.exec(`
+   CREATE INDEX IF NOT EXISTS recovery_jobs ON records(id) WHERE kind='job' AND
+     (json_extract(body,'$.status')='prepared' OR json_extract(body,'$.cleanupPending')=1 OR json_extract(body,'$.cleanupError') IS NOT NULL);
+   CREATE INDEX IF NOT EXISTS live_uploads ON records(id) WHERE kind='upload' AND
+     (json_extract(body,'$.status') IN ('uploading','publishing') OR json_extract(body,'$.maintenanceError') IS NOT NULL);
+   CREATE INDEX IF NOT EXISTS journal_job ON records(json_extract(body,'$.journalId')) WHERE kind='job' AND json_extract(body,'$.journalId') IS NOT NULL;
+  `);
   this.queue=Promise.resolve();
   this.db.exec('CREATE TABLE IF NOT EXISTS task_versions(seq INTEGER PRIMARY KEY AUTOINCREMENT,taskId TEXT NOT NULL,at INTEGER NOT NULL,body TEXT NOT NULL); CREATE INDEX IF NOT EXISTS task_versions_lookup ON task_versions(taskId,at,seq);');
   this.atomic(()=>{for(const row of this.db.prepare("SELECT id,body FROM records WHERE kind='task'").all())if(!this.db.prepare('SELECT 1 FROM task_versions WHERE taskId=? LIMIT 1').get(row.id))this.saveTaskVersion({...JSON.parse(row.body),id:row.id})});
  }
  get(kind,id){const r=this.db.prepare('SELECT body FROM records WHERE kind=? AND id=?').get(kind,id);return r?JSON.parse(r.body):null}
  all(kind){return this.db.prepare('SELECT body FROM records WHERE kind=?').all(kind).map(r=>JSON.parse(r.body))}
+ recoveryJobs(){
+  return this.db.prepare(`SELECT body FROM records INDEXED BY recovery_jobs WHERE kind='job' AND
+   (json_extract(body,'$.status')='prepared' OR json_extract(body,'$.cleanupPending')=1 OR json_extract(body,'$.cleanupError') IS NOT NULL)`).all().map(row=>JSON.parse(row.body));
+ }
+ preparedJobs(){return this.recoveryJobs().filter(j=>j.status==='prepared')}
+ liveUploads(){
+  return this.db.prepare(`SELECT body FROM records INDEXED BY live_uploads WHERE kind='upload' AND
+   (json_extract(body,'$.status') IN ('uploading','publishing') OR json_extract(body,'$.maintenanceError') IS NOT NULL)`).all().map(row=>JSON.parse(row.body));
+ }
  removedMembers(){return this.db.prepare('SELECT id,body FROM records WHERE kind=?').all('removedMember').map(r=>({...JSON.parse(r.body),personId:r.id}))}
  historicalTasks(){
   const {isHistoricalTask}=require('./historical-tasks.cjs');

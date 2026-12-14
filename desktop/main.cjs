@@ -36,7 +36,8 @@ function notifyTask(task){
 function localAddresses(){return Object.entries(os.networkInterfaces()).flatMap(([adapter,entries])=>entries.filter(e=>e.family==='IPv4'&&!e.internal&&!e.address.startsWith('169.254.')&&!e.address.startsWith('198.18.')).map(e=>({address:e.address,adapter})))}
 async function openService(){
  const dir=path.join(app.getPath('userData'),'workspaces',settings.workspace||'unconfigured');
- service=new Service(dir,{identity:settings.identity,saveIdentity:async identity=>{settings.identity=identity;await save()},host:smoke?'127.0.0.1':'0.0.0.0',port:smoke?0:47831});
+ const journalRoot=smoke?path.join(dir,'smoke-backups'):path.join('D:\\Users',path.basename(os.homedir()),'设计协作备份');
+ service=new Service(dir,{journalRoot,identity:settings.identity,saveIdentity:async identity=>{settings.identity=identity;await save()},host:smoke?'127.0.0.1':'0.0.0.0',port:smoke?0:47831});
  await service.start();service.on('change',()=>refresh().catch(()=>{}));service.on('presence',()=>refresh().catch(()=>{}));service.on('sync-status',syncStatus);
 }
 function connectClient(){
@@ -130,7 +131,7 @@ async function uploadOne(payload){
   const result=await client.rpc('archive-commit',{uploadId:batch.id});chosen.delete(payload.selectionId);await refresh();return result;
  }finally{uploading=false}
 }
- const COMMANDS=new Set(['snapshot','sync-requirements','configure','pair','pair-code','revoke','manager-connect','manager-pair-code','manager-revoke','member-remove','draft-pick','import','scan','action','received','read','archive-spec','archive-finish','archive-reopen','asset-pick','asset-drop','asset-upload','assets','history','recover','backup','export-report','product-groups','product-group-update','product-variant-move','open-requirement','open-asset','copy','preferences','pick-root','test-notification','duplicate-inspect','duplicate-repair','task-asset-location','calibrate-contribution','asset-replan','work-policy-save','work-calendar-preview','task-review','task-review-exclude','task-review-restore']);
+ const COMMANDS=new Set(['snapshot','sync-requirements','configure','pair','pair-code','revoke','manager-connect','manager-pair-code','manager-revoke','member-remove','draft-pick','import','scan','action','received','read','archive-spec','archive-finish','archive-reopen','asset-pick','asset-drop','asset-upload','assets','history','recover','backup','journal-configure','journal-clean','archive-resume','export-report','product-groups','product-group-update','product-variant-move','open-requirement','open-asset','copy','preferences','pick-root','test-notification','duplicate-inspect','duplicate-repair','task-asset-location','calibrate-contribution','asset-replan','work-policy-save','work-calendar-preview','task-review','task-review-exclude','task-review-restore']);
 async function handle(command,payload){
  if(!COMMANDS.has(command))throw Error('不支持的操作');
  if(command==='snapshot')return refresh();
@@ -202,6 +203,7 @@ async function handle(command,payload){
   if(typeof payload.autostart==='boolean')app.setLoginItemSettings({openAtLogin:payload.autostart,path:process.env.PORTABLE_EXECUTABLE_FILE||process.execPath});
   if(typeof payload.mute==='boolean')settings.mute=payload.mute;await save();return refresh();
  }
+ if(['journal-configure','journal-clean','archive-resume'].includes(command)&&(role!=='manager'||settings.remoteManager))throw Error('仅负责人主机可以使用此操作');
  if(command==='pick-root'){
   if(role!=='manager')throw Error('仅负责人可以配置 NAS');const result=await dialog.showOpenDialog(win,{title:'选择 NAS 文件夹',properties:['openDirectory']});return result.canceled?null:result.filePaths[0];
  }

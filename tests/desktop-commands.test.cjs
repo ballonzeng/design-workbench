@@ -29,6 +29,16 @@ test('desktop calibration preview passes the real IPC allowlist and routes to th
  const call=desktop.calls[0];assert.equal(call.actor,desktop.manager);assert.equal(call.command,'calibrate-contribution');assert.equal(call.payload,payload);assert.match(call.requestId,/^[0-9a-f-]{36}$/);
 });
 
+test('backup management and manual resumption are confined to the local manager window', async()=>{
+ for(const command of ['journal-clean','journal-configure','archive-resume']){
+  const local=desktopRouter(false),remote=desktopRouter(true);
+  const result=await local.invoke(command,{});
+  assert.equal(result.ok,true);assert.equal(local.calls[0].command,command);
+  const refused=await remote.invoke(command,{});
+  assert.equal(refused.ok,false);assert.equal(remote.calls.length,0);
+ }
+});
+
 test('desktop calibration confirmation routes to remote RPC with the reviewed workbook hash',async()=>{
  const desktop=desktopRouter(true),payload={taskId:'task-id',version:7,expectedHash:'a'.repeat(64)},result=await desktop.invoke('calibrate-contribution',payload);
  assert.equal(result.ok,true);assert.equal(result.value.routed,'remote');assert.deepEqual(desktop.calls,[{transport:'remote',command:'calibrate-contribution',payload}]);

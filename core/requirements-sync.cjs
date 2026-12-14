@@ -1,8 +1,8 @@
 'use strict';
 const fs=require('node:fs/promises'),path=require('node:path'),crypto=require('node:crypto');
-const R=require('./rules.cjs'),{parseRequirement,workflowFields,workbookTaskId}=require('./workbook.cjs');
+const R=require('./rules.cjs'),{parseRequirement,workflowFields,workbookTaskId,unpack}=require('./workbook.cjs');
 const {archiveIdentity,hasCurrentAssets,hasPublishingUpload,resetArchive,cancelStaleUploads}=require('./archive-state.cjs');
-const {digest}=require('./store.cjs'),{guarded,exists}=require('./nas.cjs');
+const {digest}=require('./store.cjs'),{guarded}=require('./nas.cjs');
 const {hasWorkbookLock}=require('./workbook-lock.cjs');
 // Delivery category is chosen later from the designer's finished folder name.
 const identity=t=>JSON.stringify([t.requestedAt,t.brand,t.workbookBrand,t.code,t.product]);
@@ -101,7 +101,11 @@ class RequirementsSync{
  async stop(){this.stopped=true;clearInterval(this.timer);await this.running?.catch(()=>{})}
  check(force=false,{includeCompleted=false}={}){
   if(this.stopped)return Promise.resolve({changed:0,checked:false,state:'stopped',error:'同步服务已停止，尚未检查 NAS'});
-  if(this.running)return force?this.running.then(()=>this.check(force,{includeCompleted})):this.running;
+  if(this.running){
+   if(!force||(this.forced&&(!includeCompleted||this.full)))return this.running;
+   return this.running.then(()=>this.check(force,{includeCompleted}));
+  }
+  this.forced=force;this.full=includeCompleted;
   this.running=this.run(force,includeCompleted).finally(()=>{this.running=null});return this.running;
  }
  checkTask(taskId,{acceptCodeCorrection=false}={}){
@@ -122,47 +126,92 @@ class RequirementsSync{
    if(targetId)await this.nas.ready();
    else if(this.service.ensureNasConnection)await this.service.ensureNasConnection(force);
    else if(!this.nas.config||!this.nas.lease)throw Error('NAS 未连接，尚未执行检查');
-   if(!targetId)discovery=await this.store.exclusive(()=>this.service.scanExisting({includeCompleted}));
+   const catalog=new Map();
+   if(!targetId)discovery=await this.store.exclusive(()=>this.service.scanExisting({includeCompleted,catalog}));
    const target=targetId&&this.store.get('task',targetId);if(targetId&&!target)R.fail('任务不存在',404);
-   const locations=[];
-   for(let state=0;state<R.STAGES.length;state++){
-    const dir=await guarded(this.nas.config.taskRoot,R.STAGES[state]);
-    for(const entry of await fs.readdir(dir,{withFileTypes:true}))if(entry.isFile()&&/\.xlsx$/i.test(entry.name)&&!entry.name.startsWith('~$')&&!entry.name.startsWith('.')&&(!target||fileKey(entry.name)===fileKey(target.filename)))locations.push({state,stage:R.STAGES[state],filename:entry.name});
+   const locations=[],byKey=new Map(),pendingStats=new Map();
+   const add=(state,filename)=>{
+    const key=fileKey(filename),location={state,stage:R.STAGES[state],filename};
+    if(!byKey.has(key))byKey.set(key,[]);
+    byKey.get(key).push(location);locations.push(location);
+   };
+   const list=async state=>{
+    let entries=catalog.get(state);
+    if(!entries){
+     const dir=await guarded(this.nas.config.taskRoot,R.STAGES[state]);
+     entries=await fs.readdir(dir,{withFileTypes:true});
+    }
+    for(const f of entries)if(f.isFile()&&/\.xlsx$/i.test(f.name)&&!f.name.startsWith('~$')&&!f.name.startsWith('.')&&(!target||fileKey(f.name)===fileKey(target.filename)))add(state,f.name);
+   };
+   const tasks=target?[target]:this.store.all('task');
+   const prepared=new Set(this.store.preparedJobs().map(j=>j.next?.id));
+   for(let state=0;state<4;state++)await list(state);
+   // Sealed work is opt-in. Check just the exact paths of pending deliveries
+   // and follow an active original if it disappeared from its previous stage.
+   if(includeCompleted||catalog.has(4))await list(4);
+   else {
+    const probes=tasks.filter(t=>!t.sealed&&!t.blocked&&!prepared.has(t.id)&&
+      (t.state===4||(!byKey.has(fileKey(t.filename))&&!t.workbookSyncIssue?.message?.includes('未找到原需求表'))));
+    let needHistory=false;
+    // One guarded parent plus one metadata query per pending file. If a known
+    // file is missing, check for an external rename before reporting it lost.
+    const completedDir=probes.length&&await guarded(this.nas.config.taskRoot,R.STAGES[4]);
+    for(const task of probes){
+     if(path.basename(task.filename)!==task.filename)R.fail('任务文件名无效');
+     const file=path.join(completedDir,task.filename);
+     try{
+      const st=await fs.lstat(file);
+      if(!st.isFile()||st.isSymbolicLink())R.fail('需求表必须是普通文件');
+      pendingStats.set(task.id,st);add(4,task.filename);
+     }catch(e){
+      if(e.code!=='ENOENT')throw e;
+      if(task.state===4&&!byKey.has(fileKey(task.filename))&&!task.workbookSyncIssue)needHistory=true;
+     }
+    }
+    if(needHistory){
+     for(const [k,values] of byKey)byKey.set(k,values.filter(x=>x.state!==4));
+     while(locations.at(-1)?.state===4)locations.pop();
+     await list(4);
+    }
    }
-   for(const task of target?[target]:this.store.all('task')){
+   for(const task of tasks){
     if(this.stopped)break;
     // Pending archives are still live work: saved corrections must reach upload.
     // Fully sealed history remains opt-in, including its asset-directory checks.
     if(!includeCompleted&&task.state===4&&task.sealed)continue;
-    if(task.blocked||this.store.all('job').some(j=>j.status==='prepared'&&j.next?.id===task.id))continue;
-    const matches=locations.filter(l=>fileKey(l.filename)===fileKey(task.filename));
+    if(task.blocked||prepared.has(task.id))continue;
+    const matches=byKey.get(fileKey(task.filename))||[];
     if(matches.length!==1){changed+=Number(this.issue(task,matches.length?'多个状态文件夹存在同一份需求，请保留唯一原表后同步':'五个状态文件夹内未找到原需求表，请检查是否被移动或改名'));continue}
     const location=matches[0];
     try{
+     const cache=this.seen.get(task.id);
+     const signatureFor=st=>location.stage+'/'+location.filename+':'+st.size+':'+st.mtimeMs+':'+st.ctimeMs;
+     const fresh=st=>cache&&!includeCompleted&&!targetId&&!task.workbookSyncIssue&&cache.hash===task.workbookHash&&cache.signature===signatureFor(st);
+     if(location.state===4&&pendingStats.has(task.id)&&fresh(pendingStats.get(task.id)))continue;
      const file=await guarded(this.nas.config.taskRoot,location.stage,location.filename),stat=await fs.stat(file);
-     const signature=location.stage+'/'+location.filename+':'+stat.size+':'+stat.mtimeMs;
-     const pendingArchive=task.state===4&&!includeCompleted;
-     // Ordinary refresh forces active work, but must not reread every unchanged
-     // pending workbook. First observation still hashes it, including edits made
-     // before startup; only an explicit completed refresh bypasses this cache.
-     if((!force||pendingArchive)&&this.seen.get(task.id)?.signature===signature&&this.seen.get(task.id)?.hash===task.workbookHash&&!task.workbookSyncIssue)continue;
+     if(fresh(stat))continue;
+     const signature=signatureFor(stat);
      if(await hasWorkbookLock(file,this.nas.config.taskRoot)){
       changed+=Number(this.issue(task,'检测到 Excel 占用记录；请保存并关闭，随后自动检查恢复并同步流转',location));continue;
      }
      if(stat.size>50*1024*1024)R.fail('需求表超过 50 MB，暂未同步');
-     const bytes=await fs.readFile(file),after=await fs.stat(file);if(stat.size!==after.size||stat.mtimeMs!==after.mtimeMs)continue;
+     const bytes=await fs.readFile(file),after=await fs.stat(file);if(stat.size!==after.size||stat.mtimeMs!==after.mtimeMs||stat.ctimeMs!==after.ctimeMs)continue;
      const hash=digest(bytes);
      await this.store.exclusive(async()=>{
       const current=this.store.get('task',task.id);if(!current||current.version!==task.version||current.workbookHash!==task.workbookHash)return;
-      if(current.blocked||this.store.all('job').some(j=>j.status==='prepared'&&j.next?.id===task.id))return;
-      const fields=workflowFields(bytes);
-      const internalId=workbookTaskId(bytes);
+      if(current.blocked||this.store.preparedJobs().some(j=>j.status==='prepared'&&j.next?.id===task.id))return;
+      if(hash===task.workbookHash&&location.state===task.state&&location.filename===task.filename&&current.workbookTaskId===task.id&&current.workflowFields&&!current.workbookSyncIssue){
+       this.seen.set(task.id,{signature,hash});return; // No OOXML parse for an unchanged, identified workbook.
+      }
+      const workbook=unpack(bytes);
+      const fields=workflowFields(workbook);
+      const internalId=workbookTaskId(workbook);
       if(internalId&&internalId!==task.id)R.fail('需求表内部编号属于另一任务，未同步');
       if(hash===task.workbookHash&&location.state===task.state&&location.filename===task.filename){
        if(!current.workflowFields||current.workbookSyncIssue){current.workflowFields=fields;current.workbookSyncIssue=null;this.store.put('task',task.id,current);changed++}
       }else{
        const categories=Object.fromEntries(task.items.map(i=>[i.row,i.category])),extras=Object.fromEntries(task.items.map(i=>[i.row,i.extra||0]));
-       const parsed=parseRequirement(bytes,location.filename,{categories,extras});
+       const parsed=parseRequirement(bytes,location.filename,{categories,extras},workbook);
        if(targetId&&acceptCodeCorrection&&parsed.code!==current.code){
         if(current.sealed||parsed.workbookTaskId!==current.id)R.fail('更正69码需要同一任务的原需求表，并先回退到待封存');
         if(location.state!==current.state||location.filename!==current.filename||['requestedAt','product','brand','workbookBrand','operator','requestedDesigner','title'].some(k=>parsed[k]!==current[k])||Object.keys(fields).some(k=>fields[k]!==current.workflowFields?.[k])||itemsIdentity(current.items.map(i=>({...i,code:parsed.code})))!==itemsIdentity(parsed.items.map(i=>({...i,category:current.items.find(old=>old.row===i.row)?.category}))))R.fail('本次仅支持更正69码后回退；产品、事项、时间或文件位置也有变化，请分别核对');
@@ -171,7 +220,7 @@ class RequirementsSync{
         codeCorrection={version:current.version,previousHash:current.workbookHash,hash,from:current.code,to:parsed.code};
         return;
        }
-       const next=reconcileTask(current,parsed,fields,location,Date.now(),this.store.all('upload'));
+       const next=reconcileTask(current,parsed,fields,location,Date.now(),this.store.liveUploads());
        const event={kind:'excel-synced',actor:'nas',body:{from:current.state,to:next.state,source:location.stage,filename:location.filename,owner:next.owner,itemsChanged:itemsIdentity(current.items)!==itemsIdentity(next.items),previousPoints:R.total(current),nextPoints:R.total(next)}};
        if(current.code!==next.code){event.body.codeCorrection={from:current.code,to:next.code};event.body.itemsChanged=false}
        if(next.state!==location.state){
@@ -194,14 +243,14 @@ class RequirementsSync{
    }
    this.status={...this.status,scanned:locations.length,error:null};
   }catch(e){this.status={...this.status,error:'NAS 原表同步暂未完成：'+e.message}}
-  if(!targetId&&!this.status.error){
+  if(!targetId&&!this.status.error&&includeCompleted){
    try{assetSync=await this.service.assets.reconcileMissingAssets({includeCompleted})}
    catch(e){this.status={...this.status,error:'正式资产核对暂未完成：'+e.message}}
   }
   this.status={...this.status,state:this.status.error?'failed':'ready',...(this.status.error?{}:{lastCheckedAt:Date.now()})};
-  if(changed||discovery.imported||discovery.relinked||discovery.repaired||assetSync.changed||this.status.error!==previousError||force)this.service.broadcast();
+  if(changed||discovery.imported||discovery.relinked||discovery.repaired||assetSync.changed||this.status.error!==previousError)this.service.broadcast();
   else if(!targetId)this.service.emit?.('sync-status',this.status);
-  return {checked:!this.status.error,codeCorrection,taskIssues:this.store.all('task').filter(t=>(targetId?t.id===targetId:includeCompleted||t.state!==4||!t.sealed)&&t.workbookSyncIssue).length,changed:changed+discovery.imported+discovery.relinked+discovery.repaired+assetSync.changed,workbooksChanged:changed,imported:discovery.imported,relinked:discovery.relinked,repaired:discovery.repaired,importIssues:discovery.issues.length,assetsChanged:assetSync.changed,assetsReopened:assetSync.reopened,partialAssets:assetSync.partial,...this.status};
+  return {checked:!this.status.error,codeCorrection,taskIssues:(targetId?[this.store.get('task',targetId)].filter(Boolean):this.store.all('task')).filter(t=>(targetId?t.id===targetId:includeCompleted||t.state!==4||!t.sealed)&&t.workbookSyncIssue).length,changed:changed+discovery.imported+discovery.relinked+discovery.repaired+assetSync.changed,workbooksChanged:changed,imported:discovery.imported,relinked:discovery.relinked,repaired:discovery.repaired,importIssues:discovery.issues.length,assetsChanged:assetSync.changed,assetsReopened:assetSync.reopened,partialAssets:assetSync.partial,...this.status};
  }
 }
 module.exports={RequirementsSync,reconcileTask,itemsIdentity,assignedInboxState,isBarcodeOnlyChange,onlyBarcodeSync};

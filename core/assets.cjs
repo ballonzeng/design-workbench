@@ -227,6 +227,7 @@ class Assets{
   const previous=this.store.all('upload').find(u=>currentUpload(task,u)&&u.itemId===(modern?null:itemId)&&u.actor===actor.personId&&['uploading','publishing','done'].includes(u.status)&&(!u.taskIdentity||u.taskIdentity===archiveIdentity(task))&&manifestIdentity(u)===manifestHash);
   if(hasCategoryAssets(task,spec.category,previous?.id))fail((spec.categoryName||'该类别')+'已经归档，请勿重复上传',409);
   if(previous){
+   if(previous.retryPaused)fail('当前批次已暂停，请负责人在连接与维护中恢复，无需重传',409);
    this.checkUpload(previous,task,actor);await this.nas.ready();
    if([2,3].includes(previous.storageLayout)){const assetItem=modern?{...item,category:spec.category}:item,product=await this.nas.productDirectory(assetItem);await this.resolveUploadCategory(previous,task,product,assetItem,!!previous.delivery,{create:false,freezeLegacyFlat:!previous.delivery})}
    return this.refreshReceived(previous);
@@ -271,10 +272,35 @@ class Assets{
   }catch(e){if(written)await fsp.unlink(destination).catch(()=>{});throw e}
   finally{this.inflight.delete(key)}
  }
+ paused(){
+  return this.store.liveUploads().filter(u=>u.retryPaused&&['publishing','uploading'].includes(u.status))
+    .map(u=>({id:u.id,taskId:u.taskId,attempts:u.retryFailures,error:u.error}));
+ }
+ recordFailure(id,previous,error){
+  const u=this.store.get('upload',id);
+  if(!u||!['uploading','publishing'].includes(u.status)||u.retryPaused||u.files.some(f=>!u.received?.[f.id]))return;
+  if((u.retryFailures||0)!==(previous.retryFailures||0))return;
+  const failures=(u.retryFailures||0)+1;
+  this.store.put('upload',id,{...u,error:error.message,retryFailures:failures,retryPaused:failures>=3,failedAt:Date.now()});
+ }
+ async resumePaused(id){
+  const u=this.store.get('upload',id);
+  if(!u?.retryPaused||!['publishing','uploading'].includes(u.status))fail('该批次没有暂停的重试',409);
+  const task=this.store.get('task',u.taskId);
+  if(!task||task.blocked||!currentUpload(task,u)||task.sealed||task.state!==4||this.store.preparedJobs().some(j=>j.next?.id===task.id))
+    fail('请先检查任务状态并恢复未完成的文件同步',409);
+  this.store.put('upload',id,{...u,retryFailures:0,retryPaused:false,retryAt:0});
+  const restored=await this.retryPending(u.taskId,id);
+  return {restored,error:this.store.get('upload',id)?.error};
+ }
  async commit(uploadId,actor){
   const upload=this.store.get('upload',uploadId);this.checkUpload(upload,upload&&this.store.get('task',upload.taskId),actor);
   this.lockBatch(uploadId);
-  try{return await this.commitLocked(uploadId,actor)}finally{this.busy.delete(uploadId)}
+  try{
+   if(upload.retryPaused && upload.status!=='done')fail('连续 3 次归档失败，已暂停自动重试。请负责人核对后恢复。',409);
+   return await this.commitLocked(uploadId,actor);
+  }catch(error){this.recordFailure(uploadId,upload,error);throw error}
+  finally{this.busy.delete(uploadId)}
  }
  async commitLocked(uploadId,actor){
   let u=this.store.get('upload',uploadId);if(!u||u.actor!==actor.personId)fail('没有此封存权限',403);
@@ -361,7 +387,7 @@ class Assets{
   const item=task.items.find(i=>i.id===u.itemId);
   if(!item?.sealed||item.assetId!==u.id)fail('封存记录尚未提交');
   const index={id:u.id,taskId:task.id,itemId:item.id,itemIds:u.itemIds||[item.id],code:item.code,product:u.product.name,brand:u.product.brand||item.brand,author:u.actor,path:item.assetPath,at:item.sealedAt,delivery:u.delivery,files:u.files.map(f=>({...f,path:u.published[f.id]}))};
-  u={...u,status:'done',completedAt:item.sealedAt,error:null};
+  u={...u,status:'done',retryFailures:0,retryPaused:false,retryAt:null,completedAt:item.sealedAt,error:null};
   this.store.atomic(()=>{this.store.put('asset',u.id,index);this.store.put('upload',u.id,u)});
   try{
    const auditDir=await ensureDir(this.nas.config.taskRoot,'_workbench-system','asset-records'),file=path.join(auditDir,u.id+'.json');
@@ -376,7 +402,7 @@ class Assets{
   checkStorageLayout(u);
   if(!(task.deliveries||[]).some(d=>d.id===u.id))fail('归档记录尚未提交');
   const item=task.items[0],index={id:u.id,taskId:task.id,itemId:null,itemIds:[],code:item.code,product:u.product.name,brand:u.product.brand||item.brand,author:u.actor,path:delivery.path,at:delivery.at,category:delivery.category,delivery:u.delivery,files:u.files.map(f=>({...f,path:u.published[f.id]}))};
-  u={...u,status:'done',completedAt:delivery.at,error:null};this.store.atomic(()=>{this.store.put('asset',u.id,index);this.store.put('upload',u.id,u)});
+  u={...u,status:'done',retryFailures:0,retryPaused:false,retryAt:null,completedAt:delivery.at,error:null};this.store.atomic(()=>{this.store.put('asset',u.id,index);this.store.put('upload',u.id,u)});
   try{
    const auditDir=await ensureDir(this.nas.config.taskRoot,'_workbench-system','asset-records'),file=path.join(auditDir,u.id+'.json');
    await fsp.writeFile(file,JSON.stringify(index,null,2),{flag:'wx'}).catch(e=>{if(e.code!=='EEXIST')throw e});
@@ -385,23 +411,29 @@ class Assets{
   }catch(e){u.maintenanceError='资产已归档，记录备份或暂存清理待重试：'+e.message}
   this.store.put('upload',u.id,u);
  }
- async retryPending(taskId=null){
+ async retryPending(taskId=null,onlyUpload=null){
   let restored=0;
-  for(const candidate of this.store.all('upload')){
+  for(const candidate of this.store.liveUploads()){
+   if(candidate.retryPaused||(onlyUpload&&candidate.id!==onlyUpload))continue;
    if(taskId&&candidate.taskId!==taskId)continue;
    if(!['uploading','publishing'].includes(candidate.status)||candidate.files.some(f=>!candidate.received[f.id])||[...this.inflight].some(k=>k.startsWith(candidate.id+'/')))continue;
    if(!taskId&&candidate.retryAt&&candidate.retryAt>Date.now())continue;
    const task=this.store.get('task',candidate.taskId);if(!task||task.state!==4||task.sealed||task.blocked||(candidate.archiveRound||0)!==(task.archiveRound||0))continue;
    // A recovery error can occur before recoverJob marks the task blocked. Do not
    // start another publication while that task's workbook journal is unresolved.
-   if(this.store.all('job').some(j=>j.kind==='workbook'&&j.status==='prepared'&&j.next?.id===task.id))continue;
+   if(this.store.preparedJobs().some(j=>j.kind==='workbook'&&j.status==='prepared'&&j.next?.id===task.id))continue;
    try{await this.commit(candidate.id,{role:'designer',personId:candidate.actor});restored++}
-   catch(e){const latest=this.store.get('upload',candidate.id);if(latest&&latest.status!=='done')this.store.put('upload',latest.id,{...latest,error:e.message,retryAt:Date.now()+30000})}
+   catch(e){
+    this.recordFailure(candidate.id,candidate,e);
+    const latest=this.store.get('upload',candidate.id);
+    if(latest&&['uploading','publishing'].includes(latest.status))
+     this.store.put('upload',latest.id,{...latest,error:e.message,retryAt:latest.retryPaused?null:Date.now()+30000*Math.max(1,latest.retryFailures||1)});
+   }
   }
   return restored;
  }
  async recover(){
-  for(const u of this.store.all('upload')){
+  for(const u of this.store.liveUploads()){
    const task=this.store.get('task',u.taskId),item=task?.items.find(i=>i.id===u.itemId),delivery=task?.deliveries?.find(d=>d.id===u.id);
    if(u.status==='cancelled'||!currentUpload(task,u))continue;
    if(this.busy.has(u.id)||[...this.inflight].some(k=>k.startsWith(u.id+'/')))continue;
@@ -416,7 +448,7 @@ class Assets{
   return this.store.exclusive(async()=>{
    await this.nas.ready();let changed=0,reopened=0,partial=0;
    for(const recorded of this.store.all('asset')){
-    if(!includeCompleted&&this.store.get('task',recorded.taskId)?.state===4)continue;
+    if(!includeCompleted&&this.store.get('task',recorded.taskId)?.state===4)continue; // Manual history scans include sealed assets.
     if(this.store.get('task',recorded.taskId)?.deliveryHistory?.some(h=>(h.deliveries||[]).some(d=>d.id===recorded.id)||(h.items||[]).some(i=>i.assetId===recorded.id)))continue;
     if(recorded.missingAt||!Array.isArray(recorded.files)||!recorded.files.length)continue;
     const checked=[];

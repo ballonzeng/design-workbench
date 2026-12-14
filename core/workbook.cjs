@@ -129,8 +129,8 @@ function patchBarcode(bytes,code){
  }
  wb.entries[s.file]=strToU8(xml);return Buffer.from(zipSync(wb.entries,{level:6}));
 }
-function parseRequirement(bytes,filename,{categories={},extras={}}={}){
- const wb=unpack(bytes),s=wb.status,v=a=>mergedValue(s,a);
+function parseRequirement(bytes,filename,{categories={},extras={}}={},wb=unpack(bytes)){
+ const s=wb.status,v=a=>mergedValue(s,a);
  if(normalize(v('B3'))!=='需求日期'||normalize(v('G3'))!=='分配设计'||normalize(v('L3'))!=='文件位置')fail('模板字段与当前适配版本不一致');
  const requestedAt=dateTime(compactText(v('B4')),compactText(v('C4'))),operator=safeName(cellText(v('D4')),'运营姓名'),workbookDesigner=cellText(v('G4'));
  if(workbookDesigner&&!PEOPLE.some(p=>p.name===workbookDesigner))fail('需求表中的设计师不在人员名单中');

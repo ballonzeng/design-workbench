@@ -165,7 +165,7 @@ function selectedTasks(){
 function tasksPage(){
  const unread=data.tasks.filter(t=>!t.readAt&&t.assignmentId&&t.state<4),label=person?peopleName(person)+'的任务':view==='seal'?'待封存':'我的任务';
  const title=manager()?(person?label:'任务列表'):label,description=manager()?(person?'已分配任务与等待事项，一眼看清进度。':'待分配任务优先排列，操作后需求表自动流转。'):view==='seal'?'运营已经确认完成，上传最终产物并封存。':'从这里开始设计，每一次进展都会同步给负责人。';
- const actions=(manager()?button(icon('refresh-cw')+'刷新已完结','refresh-completed','',false,!connected()):'')+(person?button(icon('arrow-left')+'返回人员','back-team'):'')+(manager()?button(icon('upload')+'上传需求','import-open','',true,!connected()):'');
+ const actions=(manager()&&filter==='4'?button(icon('refresh-cw')+'刷新已完结','refresh-completed','',false,!connected()):'')+(person?button(icon('arrow-left')+'返回人员','back-team'):'')+(manager()?button(icon('upload')+'上传需求','import-open','',true,!connected()):'');
  let html=heading(title,description,actions,manager()?'TASKS':'MY WORK');
  if(!manager()&&unread.length&&view!=='seal')html+='<div class="new-inbox"><div class="inbox-icon">'+icon('bell-ring')+'</div><div><h3>你有 '+unread.length+' 项新分配任务</h3><p>'+esc(unread.slice(0,2).map(taskName).join('、'))+'</p></div>'+button('查看新任务','open-new','data-task="'+unread[0].id+'"',true)+'</div>';
  if(view!=='seal')html+='<div class="list-tools"><div class="segmented" aria-label="任务状态">'+[['all','全部'],...states.map((s,i)=>[String(i),s]).filter(([i])=>manager()||i!=='0'),...(manager()?[['unsealed','待封存']]:[])].map(([value,label])=>'<button class="segment '+(filter===value?'active':'')+'" data-filter="'+value+'" aria-pressed="'+(filter===value)+'">'+label+(manager()?'<span class="filter-count">'+data.tasks.filter(t=>(!person||t.owner===person)&&(value==='all'||(value==='unsealed'?t.state===4&&!t.sealed&&!t.recordOnly:t.state===Number(value)))).length+'</span>':'')+'</button>').join('')+'</div><label class="search">'+icon('search')+'<input id="task-search" value="'+esc(query)+'" placeholder="搜索任务名、产品名、69码" aria-label="搜索任务"></label></div>';
@@ -206,13 +206,36 @@ function importIssueRow(issue){
  return '<li><div class="import-location"><span>所在文件夹</span><span class="import-stage s'+stageIndex+'">'+icon('folder')+esc(location)+'</span></div><strong>'+esc(issue.filename)+'</strong><span>'+esc(issue.error)+'</span></li>';
 }
 function managementConnection(){return '<section class="settings-card" style="margin-bottom:24px"><h2>'+ (data.remoteManager?'已连接负责人主机':'多电脑管理')+'</h2><p class="description">主机保持运行。第二台连接后可管理同一份任务，无需另连 NAS 任务库。</p>'+(!data.remoteManager?'<label class="field"><span>主机内网地址</span><select id="manager-host">'+(data.addresses||[]).map(a=>'<option>'+esc(a.address)+'</option>').join('')+'</select></label>'+button('生成管理连接码','manager-code')+button('停用所有远程管理连接','manager-revoke-open'):'')+'<label class="field"><span>在第二台电脑粘贴管理连接码</span><textarea id="manager-connection-code" placeholder="DW1.…"></textarea></label>'+button(data.remoteManager?'重新连接主机':'连接现有负责人主机','manager-connect','',true)+'<p id="manager-connect-status" class="description" role="status" aria-live="polite">'+esc(managerConnectionStatus)+'</p></section>'}
+function journalPanel(){
+ const policy=data.journalPolicy;
+ if(!policy)return '';
+ const {root,days,limitGB,count,bytes,lastRun,error}=policy;
+ const messages=[error,lastRun?.error,bytes>limitGB*1024**3?'已超过目标容量。需恢复或校验异常的备份将继续保留。':''].filter(Boolean);
+ return '<section class="settings-card" style="margin-top:20px"><h2>本机 Excel 备份</h2>'+
+  '<div class="summary-line"><span>'+count+' 组修改记录</span><strong>'+(bytes/1024**3).toFixed(2)+' GB / '+limitGB+' GB</strong></div>'+
+  '<label class="field"><span>备份位置</span><div class="field-line"><input class="path" id="journal-root" value="'+esc(root)+'" readonly>'+button('选择目录','pick-root','data-field="journal-root"')+'</div></label>'+
+  '<div class="journal-fields"><label class="field"><span>保留天数</span><input type="number" id="journal-days" min="1" max="365" value="'+days+'"></label>'+
+  '<label class="field"><span>容量上限（GB）</span><input type="number" id="journal-limit" min="1" max="100" value="'+limitGB+'"></label></div>'+
+  '<p class="description">超期或超出容量时，优先清理较早的副本。保留异常和待恢复记录。更换位置仅影响新备份。</p>'+
+  messages.map(m=>'<div class="form-error">'+esc(m)+'</div>').join('')+
+  '<div class="settings-action">'+button('保存备份设置','journal-save','',true)+button('清理备份','journal-preview','',false,!count)+'</div></section>';
+}
+function retryPanel(){
+ if(!data.pausedArchives?.length)return '';
+ return '<section class="settings-card" style="margin-top:20px"><h2>归档已暂停</h2><p class="description">请先关闭被占用的 Excel，核对 NAS 重命名权限。原上传文件已保留，无需重复上传。</p>'+
+ data.pausedArchives.map(u=>{
+  const task=data.tasks.find(t=>t.id===u.taskId);
+  return '<div class="notice"><strong>'+esc(task?.filename||'待核对任务')+'</strong><p>'+esc(u.error||'归档连续失败')+'</p>'+button('恢复这一批','archive-resume','data-upload="'+esc(u.id)+'"',false,!connected())+'</div>';
+ }).join('')+'</section>';
+}
 function settingsPage(){
  if(manager()&&data.remoteManager)return heading('连接与维护','当前为管理连接端，NAS 服务由主机运行。','','WORKSPACE SETTINGS')+managementConnection();
  if(!manager())return heading('连接与提醒','保持工作台在后台运行，及时接收新任务。','','PREFERENCES')+'<div class="settings-grid"><section class="settings-card"><h2>我的设备</h2><p class="description">'+esc(data.person?.name||'尚未连接')+' · '+(data.connection?.online?'已连接负责人端':'正在重连')+'</p><div class="setting-row"><div><strong>开机启动</strong><small>登录 Windows 后自动打开设计端</small></div><input class="switch" type="checkbox" data-preference="autostart" aria-label="开机启动" '+(data.preferences?.autostart?'checked':'')+'></div><div class="setting-row"><div><strong>关闭通知声音</strong><small>保留桌面提醒和应用内未读标记</small></div><input class="switch" type="checkbox" data-preference="mute" aria-label="关闭通知声音" '+(data.preferences?.mute?'checked':'')+'></div><div class="notice">关闭窗口后，设计端会继续在系统托盘运行。完全退出后，未读任务会在下次打开时补收。</div>'+button('测试通知','test-notification')+button('重新绑定设备','re-pair')+'</section><section class="settings-card"><h2>同步状态</h2><div class="summary-line"><span>负责人端</span><span>'+(data.connection?.online?'已连接':'未连接')+'</span></div><div class="summary-line"><span>NAS</span><span>'+(data.nasStatus?.connected?'连接正常':'等待恢复')+'</span></div><p class="description" style="margin-top:18px">断线时保留最近的任务信息，重新连接后再进行状态操作。</p></section></div>';
  const config=data.config||{taskRoot:TASK_ROOT,assetRoot:ASSET_ROOT};
  return heading('连接与维护','沿用现有 NAS 目录，让两端始终看到同一份任务。','','WORKSPACE SETTINGS')+managementConnection()+
- '<div class="settings-grid"><div><section class="settings-card"><h2>连接现有 NAS</h2><p class="description">原需求表在这五个文件夹中移动，封存产物进入正式资产库。</p><div class="stages-inline">'+states.map((s,i)=>'<span>'+(i+1)+'.'+s+'</span>').join('')+'</div><form id="nas-form"><label class="field"><span>任务对接库</span><div class="field-line"><input class="path" id="task-root" value="'+esc(config.taskRoot)+'" required><button class="icon-button" type="button" data-command="pick-root" data-field="task-root" aria-label="选择任务对接库">'+icon('folder-open')+'</button></div></label><label class="field"><span>正式资产库</span><div class="field-line"><input class="path" id="asset-root" value="'+esc(config.assetRoot)+'" required><button class="icon-button" type="button" data-command="pick-root" data-field="asset-root" aria-label="选择正式资产库">'+icon('folder-open')+'</button></div></label><div class="form-error" id="nas-error" hidden></div><div class="notice">'+(data.pendingWorkbookSyncVersion===1?'负责人端后台每 5 秒检查进行中及待封存任务，只重新读取保存变化的待封存原表。已封存任务请点击“刷新已完结”；修改已完结任务的事项类型或数量后，请在任务详情中点击“校准点数”。':'负责人端后台每 5 秒检查进行中任务。已完结任务请点击“刷新已完结”；修改其事项类型或数量后，请在任务详情中点击“校准点数”。')+'</div><div class="settings-action"><button type="submit" class="button primary">'+icon('plug-zap')+(data.nasStatus?.connected?'检查并连接':'连接 NAS')+'</button>'+button('立即扫描需求','scan','',false,!connected())+'</div></form></section>'+
+ '<div class="settings-grid"><div><section class="settings-card"><h2>连接现有 NAS</h2><p class="description">原需求表在这五个文件夹中移动，封存产物进入正式资产库。</p><div class="stages-inline">'+states.map((s,i)=>'<span>'+(i+1)+'.'+s+'</span>').join('')+'</div><form id="nas-form"><label class="field"><span>任务对接库</span><div class="field-line"><input class="path" id="task-root" value="'+esc(config.taskRoot)+'" required><button class="icon-button" type="button" data-command="pick-root" data-field="task-root" aria-label="选择任务对接库">'+icon('folder-open')+'</button></div></label><label class="field"><span>正式资产库</span><div class="field-line"><input class="path" id="asset-root" value="'+esc(config.assetRoot)+'" required><button class="icon-button" type="button" data-command="pick-root" data-field="asset-root" aria-label="选择正式资产库">'+icon('folder-open')+'</button></div></label><div class="form-error" id="nas-error" hidden></div><div class="notice">'+(data.pendingWorkbookSyncVersion===1?'负责人端每 5 秒检查进行中任务和待封存的原表变动。已封存任务保留缓存，需要时切到“已完结”并点击“刷新已完结”；修改已完结任务的事项类型或数量后，请在任务详情中点击“校准点数”。':'负责人端后台每 5 秒检查进行中任务。已完结任务请点击“刷新已完结”；修改其事项类型或数量后，请在任务详情中点击“校准点数”。')+'</div><div class="settings-action"><button type="submit" class="button primary">'+icon('plug-zap')+(data.nasStatus?.connected?'检查并连接':'连接 NAS')+'</button>'+button('立即扫描需求','scan','',false,!connected())+'</div></form></section>'+
  '<section class="settings-card" style="margin-top:20px"><h2>服务与数据</h2><div class="setting-row"><div><strong>开机启动负责人端</strong><small>登录 Windows 后恢复任务同步服务</small></div><input class="switch" type="checkbox" data-preference="autostart" aria-label="开机启动负责人端" '+(data.preferences?.autostart?'checked':'')+'></div><div class="notice">负责人端关闭窗口后仍会在托盘运行。完全退出或电脑关机时，设计端会等待重新连接。</div><div class="settings-action">'+button('备份任务记录','backup','',false,!connected())+button('重试文件同步','recover','',false,!data.connection?.online)+'</div>'+(data.jobs?.length?'<ul class="issue-list">'+data.jobs.map(j=>'<li><strong>文件同步待处理</strong>'+esc(j.error)+'</li>').join('')+'</ul>':'')+'</section>'+
+ retryPanel()+journalPanel()+
  (data.importIssues?.length?'<section class="settings-card" style="margin-top:20px"><h2>'+data.importIssues.length+' 份需求未导入</h2><p class="description">按所在状态文件夹找到原表，查看失败原因，修正后再次导入。</p><ul class="issue-list import-issues">'+data.importIssues.map(importIssueRow).join('')+'</ul></section>':'')+'</div>'+
  '<section class="settings-card"><h2>设计端连接</h2><p class="description">每位设计师使用自己的连接码，绑定对应的设计端。</p><label class="field"><span>这台电脑的内网地址</span><select id="host-address">'+(data.addresses||[]).map(a=>'<option value="'+a.address+'">'+a.address+' · '+esc(a.adapter)+'</option>').join('')+'</select></label><div class="device-list">'+data.people.filter(p=>p.title==='设计师'&&!p.removed).map((p,i)=>'<div class="device"><span class="avatar small a'+i+'">'+esc(p.name.slice(-2))+'</span><div class="device-name">'+esc(p.name)+'<small>'+(p.online?'在线':p.paired?'已绑定 · 离线':'尚未绑定')+'</small></div>'+button('连接','pair-person','data-person="'+p.id+'"',false,!connected())+button('移出成员','member-remove','data-person="'+p.id+'"',false,!connected())+'</div>').join('')+'</div></section></div>';
 }
@@ -236,6 +259,11 @@ function render({animate=false}={}){
  else if(view==='settings')main.innerHTML=settingsPage();
  else main.innerHTML=tasksPage();
  if(pageLoads[view]){const state=pageLoads[view],banner=document.createElement('div');banner.className='index-status';banner.setAttribute('role','status');banner.innerHTML=(state.busy?'<span class="spinner"></span>正在读取目录索引，首次读取可能较慢…':state.error?'读取失败：'+esc(state.error):'已加载保存的目录索引；NAS 新增或改名后，请点击“更新目录”。')+button(state.error?'重试':'更新目录','index-refresh','',false,state.busy);main.prepend(banner)}
+ if(manager()&&!data.remoteManager&&view!=='settings'&&(data.pausedArchives?.length||data.journalPolicy?.error)){
+  const alert=document.createElement('div');alert.className='index-status';alert.setAttribute('role','alert');
+  alert.innerHTML='<span>'+esc(data.journalPolicy?.error||('有 '+data.pausedArchives.length+' 批归档连续失败 3 次，已暂停自动重试'))+'</span><button class="button" data-view="settings">连接与维护</button>';
+  main.prepend(alert);
+ }
  if(data.workbookSync?.error){const warning=document.createElement('div');warning.className='form-error';warning.textContent=data.workbookSync.error;main.prepend(warning)}
  for(const t of data.tasks.filter(taskIssue)){
   const card=$('[data-card="'+t.id+'"] .task-content');if(!card)continue;
@@ -527,9 +555,10 @@ document.addEventListener('click',async e=>{
   }
   else if(command==='work-policy-save'){await api('work-policy-save',{month:$('#work-month').value,revision:dialogContext.policyRevision,policy:policyInput()});closeSheet();accept(await api('snapshot'));toast('工作日历已保存，目标及报表按规则重算')}
   else if(command==='refresh'||command==='refresh-completed'){
-   const sync=data.workbookSyncVersion===1?await api('sync-requirements',{includeCompleted:command==='refresh-completed'}):null;if(view==='assets')assets=await api('assets');accept(await api('snapshot'));
+   const includeCompleted=manager()&&view==='tasks'&&filter==='4';
+   const sync=data.workbookSyncVersion===1?await api('sync-requirements',{includeCompleted}):null;if(view==='assets')assets=await api('assets');accept(await api('snapshot'));
    const details=[];if(sync?.taskIssues)details.push(sync.taskIssues+' 份原表需要处理，请查看任务提示');if(sync?.importIssues)details.push(sync.importIssues+' 份需求未能导入');if(sync?.imported)details.push('新导入 '+sync.imported+' 份');if(sync?.relinked)details.push('重新关联 '+sync.relinked+' 份改名需求');if(sync?.repaired)details.push('修复 '+sync.repaired+' 个重复任务');if(sync?.assetsReopened)details.push(sync.assetsReopened+' 个任务恢复待封存');
-   toast(sync?.error||(!sync||sync.checked===false?'尚未检查 NAS，请确认负责人服务已连接':details.length?'NAS 检查完成：'+details.join('，'):command==='refresh-completed'?'已完结需求及归档文件已重新检查':data.pendingWorkbookSyncVersion===1?'进行中及待封存任务已刷新；已封存内容保留缓存':'进行中任务已刷新；已完结内容保留缓存'),!!sync?.error||!!sync?.taskIssues||!!sync?.importIssues||!sync||sync.checked===false)
+   toast(sync?.error||(!sync||sync.checked===false?'尚未检查 NAS，请确认负责人服务已连接':details.length?'NAS 检查完成：'+details.join('，'):includeCompleted?'已完结需求及归档文件已重新检查':data.pendingWorkbookSyncVersion===1?'进行中及待封存任务已刷新；已封存内容保留缓存':'进行中任务已刷新；已完结内容保留缓存'),!!sync?.error||!!sync?.taskIssues||!!sync?.importIssues||!sync||sync.checked===false)
   }
   else if(command==='calibration-preview'){
    const context=dialogContext;context.calibrationPreview=null;$('#sheet [data-command="calibration-confirm"]').disabled=true;
@@ -598,6 +627,21 @@ document.addEventListener('click',async e=>{
   else if(command==='open-asset')await api('open-asset',{assetId:el.dataset.asset});
   else if(command==='pick-root'){const selected=await api('pick-root');if(selected)document.getElementById(el.dataset.field).value=selected}
   else if(command==='backup'){await api('backup');toast('任务记录已备份到 NAS')}
+  else if(command==='archive-resume'){
+   const result=await api('archive-resume',{uploadId:el.dataset.upload});accept(await api('snapshot'));
+   toast(result.restored?'归档已恢复':result.error||'已恢复自动重试',!result.restored&&!!result.error);
+  }
+  else if(command==='journal-save'){
+   await api('journal-configure',{root:$('#journal-root').value,days:Number($('#journal-days').value),limitGB:Number($('#journal-limit').value)});
+   accept(await api('snapshot'));toast('本机备份设置已保存');
+  }
+  else if(command==='journal-preview'){
+   openSheet('清理本机 Excel 备份','<p class="description">从最早的备份开始，一次最多清理 50 组已核验的副本，包括保留期内的版本。清理后无法从本机恢复这些历史版本。待恢复和异常记录会保留，不会改动 NAS 原表。</p><div class="sheet-actions">'+button('取消','close-sheet')+button('确认清理','journal-clean','',true)+'</div>');
+  }
+  else if(command==='journal-clean'){
+   const result=await api('journal-clean',{confirmed:true});closeSheet();accept(await api('snapshot'));
+   toast(result.error||('已清理 '+result.removed+' 组，释放 '+(result.freed/1024**2).toFixed(1)+' MB，保护 '+result.protectedCount+' 组'),!!result.error);
+  }
   else if(command==='recover'){await api('recover');accept(await api('snapshot'));toast('已重新检查文件同步')}
  });
 });

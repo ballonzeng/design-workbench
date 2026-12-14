@@ -34,8 +34,9 @@ function folderName(value){
  const result=String(value??'').replace(/[\r\n\t]+/g,' ').replace(/\s+/g,' ').trim().replace(/\\/g,'＼').replace(/\//g,'／').replace(/:/g,'：').replace(/\*/g,'×').replace(/\?/g,'？').replace(/"/g,'”').replace(/</g,'＜').replace(/>/g,'＞').replace(/\|/g,'｜').replace(/[. ]+$/,'');
  return safeName(result,'产品名');
 }
+const {retryKey}=require('./workbook-journals.cjs');
 class Nas{
- constructor(store){this.store=store;this.config=null;this.lease=null;this.timer=null;this.error=null}
+ constructor(store,journals=null){this.store=store;this.journals=journals;this.config=null;this.lease=null;this.timer=null;this.error=null}
  async connect(config){
   for(const key of ['taskRoot','assetRoot'])if(typeof config[key]!=='string'||!path.isAbsolute(config[key]))fail('请选择完整的需求库和资产库路径');
   if(isInside(config.taskRoot,config.assetRoot)||isInside(config.assetRoot,config.taskRoot))fail('需求库和资产库需要分别设置，不能相互包含');
@@ -106,16 +107,25 @@ class Nas{
  }
  async sync(oldTask,next,patch,event){
   await this.ready();const source=this.taskPath(oldTask),dest=await guarded(this.config.taskRoot,STAGES[next.state],next.filename);
-  const original=await this.readTask(oldTask),patched=Object.keys(patch).length?patchWorkbook(original,patch,{resetRatingsFor:event.kind==='rollback'&&oldTask.state!==next.state?next.items:null}):original;
-  const bytes=next.workbookTaskId===next.id?identifyWorkbook(patched,next.id):patched;
+  const original=await this.readTask(oldTask);
+  const encode=()=>{
+   const patched=Object.keys(patch).length?patchWorkbook(original,patch,{resetRatingsFor:event.kind==='rollback'&&oldTask.state!==next.state?next.items:null}):original;
+   return next.workbookTaskId===next.id?identifyWorkbook(patched,next.id):patched;
+  };
   if(source!==dest&&await exists(dest))fail('目标目录已有同名需求表，未覆盖');
   const jobId=crypto.randomUUID(),backup=path.join(path.dirname(source),'.workbench-'+jobId+'.bak');
-  const journal=path.join(this.store.dir,'journals',jobId);await fsp.mkdir(journal,{recursive:true});
-  await fsp.writeFile(path.join(journal,'before.xlsx'),original,{flag:'wx'});
-  await fsp.writeFile(path.join(journal,'after.xlsx'),bytes,{flag:'wx'});
+  const managed=await this.journals?.prepare(jobId,original,encode,retryKey(oldTask,next,patch,event));
+  const bytes=managed?.bytes??encode();
+  const journal=managed?.dir??path.join(this.store.dir,'journals',jobId);
+  if(!managed){
+   await fsp.mkdir(journal,{recursive:true});
+   await fsp.writeFile(path.join(journal,'before.xlsx'),original,{flag:'wx'});
+   await fsp.writeFile(path.join(journal,'after.xlsx'),bytes,{flag:'wx'});
+  }
   next.workbookHash=digest(bytes);next.workflowFields=workflowFields(bytes);next.workbookSyncIssue=null;
   const job={id:jobId,kind:'workbook',status:'prepared',phase:'prepared',source,dest,backup,originalHash:digest(original),nextHash:next.workbookHash,next,event,at:Date.now()};
-  this.store.put('job',jobId,job);
+  if(managed){job.journalId=managed.row.id;this.journals.register(managed.row,job)}
+  else this.store.put('job',jobId,job);
   try{
    if(await fileHash(source)!==job.originalHash)fail('需求表刚刚发生变化，请重试',409);
    job.phase='moving';this.store.put('job',job.id,job);
@@ -127,10 +137,12 @@ class Nas{
    await fsp.copyFile(path.join(journal,'after.xlsx'),dest,fs.constants.COPYFILE_EXCL);
    if(await fileHash(dest)!==job.nextHash)fail('NAS 需求表写入校验失败');
    this.finishJob(job);
-   await this.cleanupBackup(job);
+   await this.finishCleanup(job);
    return next;
   }catch(e){
    if(['EPERM','EACCES'].includes(e.code)&&e.syscall==='rename'&&job.phase==='moving')e.message='NAS 拒绝重命名原需求表，请检查负责人主机使用的 NAS 账号是否有这份原表的修改、删除及重命名权限。已接收的产物保留，无需重传。原始错误：'+e.message;
+   // A write to the cleanup marker can fail after the atomic commit.
+   if(this.store.get('job',job.id)?.status==='done')return next;
    job.error=e.message;this.store.put('job',job.id,job);
    try{await this.recoverJob(job)}catch(recoveryError){e.message+='；'+recoveryError.message}
    const current=this.store.get('task',next.id);if(current?.version===next.version&&current.workbookHash===next.workbookHash)return current;
@@ -140,15 +152,26 @@ class Nas{
  rollbackUnpublishedJob(job){
   this.store.atomic(()=>{
    this.store.put('job',job.id,{...job,status:'rolled-back'});
-   if(job.recoveryBlocked){const t=this.store.get('task',job.next.id),other=this.store.all('job').some(j=>j.id!==job.id&&j.status==='prepared'&&j.next?.id===job.next.id);if(t?.blocked==='文件同步待恢复'&&!other)this.store.put('task',t.id,{...t,blocked:null})}
+   if(job.recoveryBlocked){const t=this.store.get('task',job.next.id),other=this.store.preparedJobs().some(j=>j.id!==job.id&&j.status==='prepared'&&j.next?.id===job.next.id);if(t?.blocked==='文件同步待恢复'&&!other)this.store.put('task',t.id,{...t,blocked:null})}
   });
  }
  finishJob(job){
-  this.store.atomic(()=>{this.store.put('task',job.next.id,{...job.next,blocked:null});cancelStaleUploads(this.store,job.next);this.store.event(job.event.kind,job.event.actor,job.next.id,job.event.body);this.store.put('job',job.id,{...job,status:'done',error:null})});
+  this.store.atomic(()=>{this.store.put('task',job.next.id,{...job.next,blocked:null});cancelStaleUploads(this.store,job.next);this.store.event(job.event.kind,job.event.actor,job.next.id,job.event.body);this.store.put('job',job.id,{...job,status:'done',error:null,cleanupPending:true})});
  }
- async cleanupBackup(job){if(await exists(job.backup)&&await fileHash(job.backup)===job.originalHash)await fsp.unlink(job.backup)}
+ async cleanupBackup(job){
+  if(!await exists(job.backup))return;
+  if(await fileHash(job.backup)!==job.originalHash)fail('原表备份已发生变化，保留待核对');
+  await fsp.unlink(job.backup);
+ }
+ async finishCleanup(job){
+  // Cleanup is post-commit. Never turn a committed transaction back into 'prepared'.
+  const done={...job,status:'done',error:null,cleanupPending:false,cleanupError:null};
+  try{await this.cleanupBackup(job)}
+  catch(e){done.cleanupError='历史备份清理待重试：'+e.message}
+  this.store.put('job',job.id,done);
+ }
  async recoverJob(job){
-  if(job.status==='done'){try{await this.cleanupBackup(job);if(job.cleanupError)this.store.put('job',job.id,{...job,cleanupError:null})}catch(e){this.store.put('job',job.id,{...job,cleanupError:'历史备份清理待重试：'+e.message})}return}
+  if(job.status==='done')return this.finishCleanup(job);
   await this.ready();
   for(const p of [job.source,job.dest,job.backup])await guarded(this.config.taskRoot,path.relative(this.config.taskRoot,p));
   const backupExists=await exists(job.backup),destExists=await exists(job.dest);
@@ -169,13 +192,26 @@ class Nas{
     fail('需求表同步已暂停：'+e.message+'；备份：'+job.backup);
    }
   }
-  if(destExists&&await fileHash(job.dest)===job.nextHash&&backupExists&&await fileHash(job.backup)===job.originalHash){this.finishJob(job);await this.cleanupBackup(job);return}
+  if(destExists&&await fileHash(job.dest)===job.nextHash&&backupExists&&await fileHash(job.backup)===job.originalHash){this.finishJob(job);await this.finishCleanup(job);return}
   if(backupExists&&await fileHash(job.backup)===job.originalHash&&!await exists(job.source)&&!destExists){await fsp.rename(job.backup,job.source);this.store.put('job',job.id,{...job,status:'rolled-back'});return}
   if(!backupExists&&await exists(job.source)&&await fileHash(job.source)===job.originalHash){this.store.put('job',job.id,{...job,status:'rolled-back'});return}
   const t=this.store.get('task',job.next.id);if(t)this.store.put('task',t.id,{...t,blocked:'文件同步待恢复'});
   fail('文件同步状态需要核对，保留了原文件备份');
  }
- async recover(taskId=null){const failures=[];for(const job of this.store.all('job'))if(job.kind==='workbook'&&job.status!=='rolled-back'&&(!taskId||job.next?.id===taskId)){try{await this.recoverJob(job)}catch(e){this.store.put('job',job.id,{...job,error:e.message});failures.push(e)}}if(failures.length)throw failures[0]}
+ async recover(taskId=null){
+  const failures=[];
+  const jobs=this.store.recoveryJobs?.()??this.store.all('job');
+  for(const job of jobs){
+   if(job.kind!=='workbook'||job.status==='rolled-back'||(taskId&&job.next?.id!==taskId))continue;
+   try{await this.recoverJob(job)}
+   catch(e){
+    const latest=this.store.get?.('job',job.id)??job;
+    this.store.put('job',job.id,{...latest,error:e.message});
+    failures.push(e);
+   }
+  }
+  if(failures.length)throw failures[0];
+ }
  async productDirectory(item,create=false){
   await this.ready();const root=this.config.assetRoot;
   const matches=[];

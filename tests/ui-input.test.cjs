@@ -68,3 +68,17 @@ test('renderer upload reaches desktop batch handler and rejects a different task
  vm.runInContext('let uploadJob=null,dialogContext={taskId:"t",selection:{selectionId:"s"}};async function upload(){'+source.slice(start,end)+'}',context);
  await context.upload();assert.equal(uploaded,1);assert.equal(vm.runInContext('uploadJob.status',context),'done');
 });
+
+test('completed refresh and backup actions are exposed in the proper manager views',()=>{
+ const ctx=vm.createContext({data:{tasks:[],pausedArchives:[],journalPolicy:{root:'disk',days:7,limitGB:3,bytes:0,count:0}},manager:()=>true,filter:'all',person:null,view:'tasks',heading:(a,b,actions)=>actions,esc:String,states:['A','B','C','D','E'],connected:()=>true,button:(a,cmd)=>cmd,empty:()=>'',icon:()=>'',query:''});
+ const render=source.slice(source.indexOf('function selectedTasks()'),source.indexOf('\n}',source.indexOf('function tasksPage()'))+2);
+ vm.runInContext(render,ctx);
+ assert.doesNotMatch(ctx.tasksPage(),/refresh-completed/);
+ ctx.filter='4';assert.match(ctx.tasksPage(),/refresh-completed/);
+ vm.runInContext(source.slice(source.indexOf('function journalPanel('),source.indexOf('function settingsPage(')),ctx);
+ assert.match(ctx.journalPanel(),/journal-save/);
+ assert.match(ctx.journalPanel(),/journal-preview/);
+ assert.equal(ctx.retryPanel(),'');
+ ctx.data.pausedArchives=[{id:'test',attempts:3}];
+ assert.match(ctx.retryPanel(),/archive-resume/);
+});

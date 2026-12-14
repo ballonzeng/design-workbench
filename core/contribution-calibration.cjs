@@ -12,7 +12,7 @@ async function calibrateContribution(service,actor,payload){
  if(!old)R.fail('任务不存在',404);
  if(old.state!==4)R.fail('仅已完结任务可以校准点数',409);
  if(payload.version!==old.version)R.fail('任务已更新，请刷新后重新校准',409);
- if(old.blocked||store.all('job').some(j=>j.status==='prepared'&&j.next?.id===old.id)||store.all('upload').some(u=>currentUpload(old,u)&&['uploading','publishing'].includes(u.status)))R.fail('任务存在待处理的文件同步或上传，请完成后再校准',409);
+ if(old.blocked||(store.preparedJobs?.()??store.all('job')).some(j=>j.status==='prepared'&&j.next?.id===old.id)||store.all('upload').some(u=>currentUpload(old,u)&&['uploading','publishing'].includes(u.status)))R.fail('任务存在待处理的文件同步或上传，请完成后再校准',409);
  await nas.ready();
  const key=name=>name.toLowerCase().replace(/-[^-]+\.xlsx$/,'');let copies=0;
  for(const stage of R.STAGES)for(const entry of await fs.readdir(await guarded(nas.config.taskRoot,stage),{withFileTypes:true}))if(entry.isFile()&&/\.xlsx$/i.test(entry.name)&&!entry.name.startsWith('~$')&&key(entry.name)===key(old.filename))copies++;
